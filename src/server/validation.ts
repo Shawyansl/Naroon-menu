@@ -18,6 +18,10 @@ export const imageSchema = z
   .string()
   .max(2048)
   .refine((value) => {
+    if (
+      /^\/api\/images\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value)
+    )
+      return true;
     if (/^\/images\/[a-zA-Z0-9/_-]+\.(?:png|jpe?g|webp|avif)$/i.test(value)) return true;
     try {
       const url = new URL(value);
@@ -34,7 +38,10 @@ export const imageSchema = z
   }, "آدرس تصویر مجاز نیست.");
 export const createOrderSchema = z
   .object({
-    tableId: uuidSchema,
+    fulfillmentType: z.enum(["dine_in", "pickup", "delivery"]).default("dine_in"),
+    tableId: uuidSchema.optional(),
+    deliveryAddress: z.string().trim().min(10).max(500).optional(),
+    expectedDeliveryFee: z.number().int().min(0).max(100_000_000).optional(),
     items: z
       .array(
         z
@@ -50,6 +57,36 @@ export const createOrderSchema = z
       .refine((items) => new Set(items.map((item) => item.itemId)).size === items.length),
     note: z.string().trim().max(500).optional(),
   })
+  .strict()
+  .superRefine((body, context) => {
+    if (body.fulfillmentType === "dine_in" ? !body.tableId : body.tableId !== undefined)
+      context.addIssue({
+        code: "custom",
+        path: ["tableId"],
+        message: "میز فقط برای سرو در رستوران لازم است.",
+      });
+    if (body.fulfillmentType === "delivery") {
+      if (body.deliveryAddress === undefined)
+        context.addIssue({
+          code: "custom",
+          path: ["deliveryAddress"],
+          message: "آدرس ارسال لازم است.",
+        });
+      if (body.expectedDeliveryFee === undefined)
+        context.addIssue({
+          code: "custom",
+          path: ["expectedDeliveryFee"],
+          message: "هزینهٔ پیک را تأیید کنید.",
+        });
+    } else if (body.deliveryAddress !== undefined || body.expectedDeliveryFee !== undefined) {
+      context.addIssue({
+        code: "custom",
+        message: "آدرس و هزینهٔ پیک فقط برای ارسال با پیک مجاز است.",
+      });
+    }
+  });
+export const updateRestaurantSchema = z
+  .object({ deliveryFee: z.number().int().min(0).max(100_000_000) })
   .strict();
 export const loginSchema = z
   .object({ username: usernameSchema, password: z.string().min(1).max(128) })
@@ -58,7 +95,15 @@ export const updateOrderSchema = z.discriminatedUnion("action", [
   z
     .object({
       action: z.literal("status"),
-      status: z.enum(["pending", "preparing", "ready", "delivered", "rejected", "cancelled"]),
+      status: z.enum([
+        "pending",
+        "preparing",
+        "ready",
+        "out_for_delivery",
+        "delivered",
+        "rejected",
+        "cancelled",
+      ]),
       expectedVersion: z.number().int().min(1).max(2_147_483_646),
       reason: z.string().trim().max(500).optional(),
     })
@@ -126,3 +171,35 @@ export function parse<T>(schema: z.ZodType<T>, input: unknown): T {
   if (!result.success) throw invalid();
   return result.data;
 }
+
+export function latinDigits(value: string): string {
+  return value.replace(/[۰-۹٠-٩]/g, (digit) =>
+    String(digit.charCodeAt(0) - (digit >= "۰" ? 1776 : 1632)),
+  );
+}
+export function canonicalPhone(value: string): string {
+  const normalized = latinDigits(value).replace(/\s/g, "");
+  if (/^09[0-9]{9}$/.test(normalized)) return "+98" + normalized.slice(1);
+  if (/^989[0-9]{9}$/.test(normalized)) return "+" + normalized;
+  return normalized;
+}
+export const requestOtpSchema = z
+  .object({
+    phone: z
+      .string()
+      .max(40)
+      .transform(canonicalPhone)
+      .pipe(z.string().regex(/^\+989[0-9]{9}$/)),
+  })
+  .strict();
+export const verifyOtpSchema = z
+  .object({
+    challengeId: uuidSchema,
+    code: z
+      .string()
+      .max(12)
+      .transform(latinDigits)
+      .pipe(z.string().regex(/^[0-9]{6}$/)),
+  })
+  .strict();
+export const readNotificationSchema = z.object({ read: z.literal(true) }).strict();

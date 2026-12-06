@@ -41,6 +41,23 @@ export function tableDto(row: Record<string, unknown>): AdminTable {
     isActive: Boolean(row.is_active),
   };
 }
+export function restaurantDto(row: Record<string, unknown>): RestaurantInfo {
+  return {
+    name: String(row.name),
+    description: String(row.description),
+    address: String(row.address),
+    phone: String(row.phone),
+    currency: "TOMAN",
+    deliveryFee: Number(row.delivery_fee),
+  };
+}
+export async function updateRestaurant(deliveryFee: number): Promise<RestaurantInfo> {
+  const result = await query("UPDATE restaurant SET delivery_fee=$1 WHERE singleton RETURNING *", [
+    deliveryFee,
+  ]);
+  if (!result.rows[0]) throw missing();
+  return restaurantDto(result.rows[0]);
+}
 export async function readMenu(admin: true): Promise<AdminMenuResponse>;
 export async function readMenu(admin?: false): Promise<MenuResponse>;
 export async function readMenu(admin = false): Promise<AdminMenuResponse | MenuResponse> {
@@ -48,10 +65,10 @@ export async function readMenu(admin = false): Promise<AdminMenuResponse | MenuR
   return transaction(async (client) => {
     await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
     const restaurantResult = await client.query(
-      "SELECT name,description,address,phone,currency FROM restaurant WHERE singleton",
+      "SELECT name,description,address,phone,currency,delivery_fee FROM restaurant WHERE singleton",
     );
-    const restaurant = restaurantResult.rows[0] as RestaurantInfo | undefined;
-    if (!restaurant) throw new Error("Restaurant has not been seeded");
+    if (!restaurantResult.rows[0]) throw new Error("Restaurant has not been seeded");
+    const restaurant = restaurantDto(restaurantResult.rows[0]);
     const categories = (
       await client.query(
         `SELECT * FROM categories ${admin ? "" : "WHERE is_active"} ORDER BY sort_order,id`,

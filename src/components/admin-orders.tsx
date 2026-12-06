@@ -15,6 +15,7 @@ import {
 import { api, ApiError, errorMessage, usePolling } from "@/lib/client";
 import { date, money, number, statusLabel } from "@/lib/format";
 import {
+  FULFILLMENT_LABELS,
   ORDER_STATUSES,
   ORDER_TRANSITIONS,
   type AdminOrder,
@@ -22,11 +23,13 @@ import {
   type AdminOrdersResponse,
   type OrderStatus,
 } from "@/lib/contracts";
+import { customerPhone } from "./customer-session";
 import { Dialog, Empty, ErrorNotice, Loading, Payment, Status } from "./ui";
 const actions: Partial<Record<OrderStatus, string>> = {
   preparing: "تأیید و شروع آماده‌سازی",
   ready: "آماده شد",
   delivered: "تحویل شد",
+  out_for_delivery: "تحویل به پیک",
   rejected: "رد سفارش",
   cancelled: "لغو سفارش",
 };
@@ -56,7 +59,10 @@ export function AdminOrders() {
     (order) =>
       (filter === "all" || order.status === filter) &&
       (payment === "all" || order.paymentStatus === payment) &&
-      (!search.trim() || `${order.orderNumber} ${order.tableName}`.includes(search.trim())),
+      (!search.trim() ||
+        `${order.orderNumber} ${order.tableName} ${order.customerPhone || ""} ${order.deliveryAddress || ""} ${FULFILLMENT_LABELS[order.fulfillmentType]}`.includes(
+          search.trim(),
+        )),
   );
   const next = cursor === undefined ? data?.nextCursor : cursor;
   async function loadMore() {
@@ -158,10 +164,10 @@ export function AdminOrders() {
         <div className="orders-toolbar">
           <label className="search-field">
             <Search size={18} />
-            <span className="sr-only">جست‌وجوی شماره سفارش یا میز</span>
+            <span className="sr-only">جست‌وجوی سفارش، میز یا موبایل</span>
             <input
               type="search"
-              placeholder="شمارهٔ سفارش یا میز…"
+              placeholder="سفارش، میز یا موبایل…"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
@@ -206,7 +212,7 @@ export function AdminOrders() {
               <table className="orders-table">
                 <thead>
                   <tr>
-                    <th>سفارش / میز</th>
+                    <th>سفارش / روش دریافت</th>
                     <th>اقلام</th>
                     <th>مبلغ</th>
                     <th>وضعیت</th>
@@ -223,7 +229,10 @@ export function AdminOrders() {
                         <button className="order-number text-button" onClick={() => open(order)}>
                           <bdi>#{order.orderNumber}</bdi>
                         </button>
-                        <strong className="table-name">{order.tableName}</strong>
+                        <strong className="table-name">
+                          {FULFILLMENT_LABELS[order.fulfillmentType]}
+                          {order.fulfillmentType === "dine_in" ? ` · ${order.tableName}` : ""}
+                        </strong>
                         <small>{date(order.createdAt)}</small>
                       </td>
                       <td>
@@ -260,7 +269,8 @@ export function AdminOrders() {
                 <article key={order.id} className="mobile-order-card">
                   <div>
                     <strong>
-                      <bdi>#{order.orderNumber}</bdi> · {order.tableName}
+                      <bdi>#{order.orderNumber}</bdi> · {FULFILLMENT_LABELS[order.fulfillmentType]}
+                      {order.fulfillmentType === "dine_in" ? ` · ${order.tableName}` : ""}
                     </strong>
                     <Status status={order.status} />
                   </div>
@@ -318,13 +328,34 @@ export function AdminOrders() {
         {selected ? (
           <>
             <div className="order-detail-meta">
-              <h3>{selected.tableName}</h3>
+              <h3>
+                {FULFILLMENT_LABELS[selected.fulfillmentType]}
+                {selected.fulfillmentType === "dine_in" ? ` · ${selected.tableName}` : ""}
+              </h3>
               <span>{date(selected.createdAt)}</span>
             </div>
             <div className="status-row">
               <Status status={selected.status} />
               <Payment value={selected.paymentStatus} />
             </div>
+            {selected.customerPhone || selected.deliveryAddress ? (
+              <div className="notice delivery-details">
+                {selected.customerPhone ? (
+                  <p>
+                    <strong>شمارهٔ مشتری: </strong>
+                    <a href={`tel:${selected.customerPhone}`}>
+                      <bdi>{customerPhone(selected.customerPhone)}</bdi>
+                    </a>
+                  </p>
+                ) : null}
+                {selected.deliveryAddress ? (
+                  <p>
+                    <strong>آدرس تحویل: </strong>
+                    {selected.deliveryAddress}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
             <div className="receipt-items">
               {selected.items.map((line, index) => (
                 <div className="receipt-item" key={`${line.itemId}-${index}`}>
@@ -338,6 +369,18 @@ export function AdminOrders() {
                 </div>
               ))}
             </div>
+            {selected.fulfillmentType === "delivery" ? (
+              <div className="fee-breakdown">
+                <div>
+                  <span>جمع غذاها</span>
+                  <strong>{money(selected.subtotal)}</strong>
+                </div>
+                <div>
+                  <span>هزینهٔ پیک</span>
+                  <strong>{money(selected.deliveryFee)}</strong>
+                </div>
+              </div>
+            ) : null}
             <div className="cart-total">
               <span>مبلغ سفارش</span>
               <strong>{money(selected.total)}</strong>
@@ -359,8 +402,9 @@ export function AdminOrders() {
                 {ORDER_TRANSITIONS[selected.status]
                   .filter(
                     (value) =>
-                      selected.paymentStatus !== "paid" ||
-                      !["rejected", "cancelled"].includes(value),
+                      (value !== "out_for_delivery" || selected.fulfillmentType === "delivery") &&
+                      (selected.paymentStatus !== "paid" ||
+                        !["rejected", "cancelled"].includes(value)),
                   )
                   .map((value) => (
                     <button

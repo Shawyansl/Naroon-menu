@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import sharp from "sharp";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import type {
   AdminMenuResponse,
   AdminOrderResponse,
+  ImageUploadResponse,
   MenuItemResponse,
   StaffUserResponse,
   TableResponse,
@@ -19,6 +21,7 @@ import {
 
 let ownerApi: APIRequestContext;
 let cashierId: string;
+let restoreDeliveryFee: number | undefined;
 const cleanupItems: string[] = [];
 const cleanupTables: string[] = [];
 const cashier = {
@@ -42,6 +45,8 @@ test.beforeAll(async ({ playwright }) => {
 
 test.afterAll(async () => {
   if (ownerApi) {
+    if (restoreDeliveryFee !== undefined)
+      await ownerApi.patch("/api/admin/restaurant", { data: { deliveryFee: restoreDeliveryFee } });
     for (const id of cleanupItems)
       await ownerApi.patch(`/api/admin/menu/items/${id}`, { data: { isActive: false } });
     for (const id of cleanupTables)
@@ -68,11 +73,14 @@ async function applyOrderAction(page: Page, action: string) {
 test("cashier signs in, accepts a real order, prepares, delivers and records payment independently", async ({
   page,
 }, testInfo) => {
-  const { order } = await placeThreeItemOrder(page);
+  const { order, phone } = await placeThreeItemOrder(page);
+  expect(order.fulfillmentType).toBe("dine_in");
+  expect(order.deliveryFee).toBe(0);
+  expect(order.customerPhone).toBe(phone);
   await loginThroughUI(page, cashier);
   await expect(page.getByRole("heading", { name: "سفارش‌ها", exact: true })).toBeVisible();
   await page
-    .getByRole("searchbox", { name: "جست‌وجوی شماره سفارش یا میز" })
+    .getByRole("searchbox", { name: "جست‌وجوی سفارش، میز یا موبایل" })
     .fill(order.orderNumber);
   if (testInfo.project.name === "mobile360") {
     const card = page.locator(".mobile-order-card").filter({ hasText: order.orderNumber });
@@ -82,6 +90,7 @@ test("cashier signs in, accepts a real order, prepares, delivers and records pay
     await page.getByRole("button", { name: `#${order.orderNumber}`, exact: true }).click();
   }
   await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(`0${phone.slice(3)}`);
   const preparing = await applyOrderAction(page, "تأیید و شروع آماده‌سازی");
   expect(preparing.status).toBe("preparing");
   expect(preparing.paymentStatus).toBe("unpaid");
@@ -108,6 +117,12 @@ test("cashier signs in, accepts a real order, prepares, delivers and records pay
 
 test("cashier cannot open owner-only pages or use their APIs", async ({ page }) => {
   await loginThroughUI(page, cashier);
+  const forbiddenUpload = await page.request.post("/api/admin/uploads", {
+    headers: { Origin: e2eOrigin() },
+    multipart: { file: { name: "fake.png", mimeType: "image/png", buffer: Buffer.from("denied") } },
+  });
+  expect(forbiddenUpload.status()).toBe(403);
+  expect((await forbiddenUpload.json()).error.code).toBe("FORBIDDEN");
   for (const endpoint of ["/api/admin/menu", "/api/admin/users"]) {
     const response = await page.request.get(endpoint);
     expect(response.status()).toBe(403);
@@ -141,7 +156,34 @@ test("owner manages menu and active tables and downloads the common QR", async (
     .getByLabel("دسته‌بندی", { exact: true })
     .selectOption(menu.categories.find((category) => category.isActive)!.id);
   await editor.getByLabel("قیمت (تومان)", { exact: true }).fill("123000");
-  await editor.getByLabel("آدرس تصویر", { exact: true }).fill(menu.items[0].imageUrl);
+  await expect(editor.getByLabel("آدرس تصویر", { exact: true })).toHaveCount(0);
+  const photo = await sharp({
+    create: { width: 96, height: 64, channels: 3, background: "#bc5b3b" },
+  })
+    .png()
+    .toBuffer();
+  const uploadResponse = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/admin/uploads") && response.request().method() === "POST",
+  );
+  await editor
+    .locator('input[type="file"]')
+    .setInputFiles({ name: "pizza-from-phone.png", mimeType: "image/png", buffer: photo });
+  const uploaded = await uploadResponse;
+  expect(uploaded.status()).toBe(201);
+  const image = (await uploaded.json()) as ImageUploadResponse;
+  expect(image.imageUrl).toMatch(/^\/api\/images\/[a-f0-9-]+$/);
+  const imageDownload = await page.request.get(image.imageUrl);
+  expect(imageDownload.status()).toBe(200);
+  expect(imageDownload.headers()["content-type"]).toContain("image/webp");
+  expect(imageDownload.headers()["x-content-type-options"]).toBe("nosniff");
+  expect((await sharp(await imageDownload.body()).metadata()).format).toBe("webp");
+  await expect(editor.locator('input[name="imageUrl"]')).toHaveValue(image.imageUrl);
+  await assertNoHorizontalOverflow(page);
+  await page.screenshot({
+    path: `output/playwright/upload-editor-${testInfo.project.name}.png`,
+    fullPage: true,
+  });
   const save = page.waitForResponse(
     (response) =>
       response.request().method() === "POST" && response.url().endsWith("/api/admin/menu/items"),
@@ -152,6 +194,12 @@ test("owner manages menu and active tables and downloads the common QR", async (
   const { item } = (await saved.json()) as MenuItemResponse;
   cleanupItems.push(item.id);
   expect(item.price).toBe(123000);
+  expect(item.imageUrl).toBe(image.imageUrl);
+  const persisted = await ownerApi.get("/api/admin/menu");
+  expect(
+    ((await persisted.json()) as AdminMenuResponse).items.find((value) => value.id === item.id)
+      ?.imageUrl,
+  ).toBe(image.imageUrl);
   await expect(editor).not.toBeVisible();
   await page.getByRole("searchbox", { name: "جست‌وجوی غذا" }).fill(foodName);
   await expect(page.getByRole("heading", { name: foodName, exact: true })).toBeVisible();
@@ -190,6 +238,22 @@ test("owner manages menu and active tables and downloads the common QR", async (
     false,
   );
 
+  restoreDeliveryFee = menu.restaurant.deliveryFee;
+  await page
+    .getByLabel("هزینهٔ پیک (تومان)", { exact: true })
+    .fill(String(restoreDeliveryFee + 1000));
+  const feeSaved = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/admin/restaurant") && response.request().method() === "PATCH",
+  );
+  await page.getByRole("button", { name: "ذخیرهٔ هزینه", exact: true }).click();
+  expect((await feeSaved).status()).toBe(200);
+  expect((await (await page.request.get("/api/menu")).json()).restaurant.deliveryFee).toBe(
+    restoreDeliveryFee + 1000,
+  );
+  await ownerApi.patch("/api/admin/restaurant", { data: { deliveryFee: restoreDeliveryFee } });
+  restoreDeliveryFee = undefined;
+
   await page.goto("/admin/qr");
   await expect(page.getByRole("heading", { name: "کد QR منو", exact: true })).toBeVisible();
   await expect(page.getByRole("img", { name: "کد QR مشترک منوی رستوران نارون" })).toHaveAttribute(
@@ -217,4 +281,41 @@ test("owner manages menu and active tables and downloads the common QR", async (
     body: await page.screenshot({ fullPage: true }),
     contentType: "image/png",
   });
+});
+
+test("owner sees clear upload errors for oversized and disguised active files", async ({
+  page,
+}) => {
+  await loginThroughUI(page);
+  await page.goto("/admin/menu");
+  await page.getByRole("button", { name: "افزودن غذا", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "افزودن غذا", exact: true });
+  const file = editor.locator('input[type="file"]');
+  let attempted = 0;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/api/admin/uploads") && request.method() === "POST") attempted++;
+  });
+  await file.setInputFiles({
+    name: "too-large.png",
+    mimeType: "image/png",
+    buffer: Buffer.alloc(8 * 1024 * 1024 + 1),
+  });
+  await expect(editor.getByRole("alert")).toContainText("۸ مگابایت");
+  expect(attempted).toBe(0);
+  const rejected = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/admin/uploads") && response.request().method() === "POST",
+  );
+  await file.setInputFiles({
+    name: "looks-like-pizza.png",
+    mimeType: "image/png",
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+  });
+  const response = await rejected;
+  expect(response.status()).toBe(400);
+  expect((await response.json()).error.code).toBe("VALIDATION_ERROR");
+  await expect(editor.getByRole("alert")).toContainText("عکس");
+  await expect(editor.locator('input[name="imageUrl"]')).toHaveValue("");
+  await expect(editor.getByRole("button", { name: "ذخیرهٔ تغییرات", exact: true })).toBeDisabled();
+  await assertNoHorizontalOverflow(page);
 });

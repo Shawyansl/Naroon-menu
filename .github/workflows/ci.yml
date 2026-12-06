@@ -40,9 +40,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Generate disposable test account password
+      - name: Generate disposable test secrets
         run: |
           node --input-type=module -e 'import { randomBytes } from "node:crypto"; import { appendFileSync } from "node:fs"; const p = randomBytes(24).toString("base64url"); console.log("::add-mask::" + p); appendFileSync(process.env.GITHUB_ENV, "SEED_OWNER_PASSWORD=" + p + "\n");'
+          node --input-type=module -e 'import { randomBytes } from "node:crypto"; import { appendFileSync } from "node:fs"; const p = randomBytes(32).toString("hex"); console.log("::add-mask::" + p); appendFileSync(process.env.GITHUB_ENV, "OTP_HASH_SECRET=" + p + "\n");'
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { CustomerProvider } from "@/components/customer-session";
 import "@fontsource/vazirmatn/400.css";
 import "@fontsource/vazirmatn/500.css";
 import "@fontsource/vazirmatn/700.css";
@@ -15,7 +16,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <a className="skip-link" href="#main">
           رفتن به محتوای اصلی
         </a>
-        {children}
+        <CustomerProvider>{children}</CustomerProvider>
       </body>
     </html>
   );

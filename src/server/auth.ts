@@ -32,11 +32,11 @@ export async function verifyPassword(password: string, encoded: string): Promise
   return timingSafeEqual(derived, Buffer.from(usable[2], "hex")) && !!match;
 }
 export const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
-function readToken(request: NextRequest, name: string): string | null {
+export function readToken(request: NextRequest, name: string): string | null {
   const value = request.cookies.get(name)?.value;
   return value && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
 }
-function setCookie(response: NextResponse, name: string, token: string, maxAge: number) {
+export function setCookie(response: NextResponse, name: string, token: string, maxAge: number) {
   response.cookies.set(name, token, {
     httpOnly: true,
     sameSite: "lax",
@@ -63,14 +63,17 @@ export async function requireGuest(request: NextRequest) {
   return id;
 }
 export async function establishGuest(request: NextRequest, response: NextResponse) {
-  if (await guestId(request)) return;
+  const existing = await guestId(request);
+  if (existing) return existing;
   await rateLimit(`guest-create:${networkKey(request)}`, 240, 60);
   const token = randomBytes(32).toString("base64url");
+  const id = randomUUID();
   await query(
     "INSERT INTO guest_sessions(id,token_hash,expires_at) VALUES($1,$2,now()+$3 * interval '1 second')",
-    [randomUUID(), tokenHash(token), GUEST_SECONDS],
+    [id, tokenHash(token), GUEST_SECONDS],
   );
   setCookie(response, GUEST_COOKIE, token, GUEST_SECONDS);
+  return id;
 }
 export function staffDto(row: Record<string, unknown>): StaffUser {
   return {

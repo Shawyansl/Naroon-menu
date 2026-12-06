@@ -38,6 +38,8 @@ import { createStaff, updateStaff } from "../src/server/staff";
 import { readMenu, updateMenuRecord } from "../src/server/menu";
 import type { CreateOrderRequest, StaffUser } from "../src/lib/contracts";
 
+import { CUSTOMER_COOKIE } from "../src/server/customer";
+
 const testUrl = process.env.TEST_DATABASE_URL;
 const enabled = Boolean(testUrl);
 const schema = `backend_test_${randomUUID().replaceAll("-", "")}`;
@@ -360,15 +362,25 @@ test("real PostgreSQL invariants and HTTP access controls", { skip: !enabled }, 
       const menu = await getMenu(request("/api/menu"));
       assert.equal(menu.status, 200);
       assert.match(menu.headers.get("set-cookie") || "", /HttpOnly/i);
+      const customerToken = Buffer.from(randomUUID() + randomUUID())
+        .toString("base64url")
+        .slice(0, 43);
+      const customerId = randomUUID();
+      await query("INSERT INTO customers(id,phone) VALUES($1,'+989121111111')", [customerId]);
+      await query(
+        "INSERT INTO customer_sessions(token_hash,customer_id,expires_at) VALUES($1,$2,now()+interval '1 day')",
+        [tokenHash(customerToken), customerId],
+      );
+      const customerCookie = `${GUEST_COOKIE}=${guestToken}; ${CUSTOMER_COOKIE}=${customerToken}`;
       const created = await postOrder(
-        request("/api/orders", "POST", validBody(), `${GUEST_COOKIE}=${guestToken}`, {
+        request("/api/orders", "POST", validBody(), customerCookie, {
           "idempotency-key": randomUUID(),
         }),
       );
       assert.equal(created.status, 201);
       const id = (await created.json()).order.id;
       const own = await getReceipt(id)(
-        request(`/api/orders/${id}`, "GET", undefined, `${GUEST_COOKIE}=${guestToken}`),
+        request(`/api/orders/${id}`, "GET", undefined, customerCookie),
       );
       assert.equal(own.status, 200);
       assert.equal("history" in (await own.json()).order, false);

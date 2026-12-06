@@ -41,6 +41,8 @@ if (!existsSync(envFile)) {
       "SEED_OWNER_USERNAME=owner",
       `SEED_OWNER_PASSWORD=${ownerPassword}`,
       "SEED_OWNER_DISPLAY_NAME=مدیر رستوران",
+      "SMS_PROVIDER=local",
+      `OTP_HASH_SECRET=${randomBytes(32).toString("hex")}`,
       "",
     ].join("\n"),
     { mode: 0o600, flag: "wx" },

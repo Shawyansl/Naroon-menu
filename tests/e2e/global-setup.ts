@@ -1,3 +1,4 @@
+import { rm } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { Pool } from "pg";
 import { testEnvironment } from "./environment";
@@ -20,6 +21,7 @@ export default async function globalSetup() {
       );
     }
   }
+  await rm(env.SMS_OUTBOX_PATH, { force: true });
   // Repeatable suites should not inherit login throttling from a prior local run.
   const pool = new Pool({ connectionString: env.DATABASE_URL });
   try {

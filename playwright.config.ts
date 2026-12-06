@@ -12,7 +12,14 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   globalSetup: "./tests/e2e/global-setup.ts",
-  reporter: [["list"], ["html", { outputFolder: "output/playwright/report", open: "never" }]],
+  reporter: [
+    ["./tests/e2e/redacting-reporter.ts"],
+    ["list"],
+    [
+      "html",
+      { outputFolder: process.env.E2E_REPORT_DIR || "output/playwright/report", open: "never" },
+    ],
+  ],
   outputDir: "test-results",
   use: {
     baseURL: env.APP_ORIGIN,
@@ -20,7 +27,8 @@ export default defineConfig({
     timezoneId: "Asia/Tehran",
     // Traces can retain credentials submitted in the login flow.
     trace: "off",
-    screenshot: "only-on-failure",
+    // OTP fields can contain a live code on failure; attach only explicit safe screenshots.
+    screenshot: "off",
     video: "off",
     ...(existsSync("/usr/bin/google-chrome") ? { channel: "chrome" } : {}),
   },

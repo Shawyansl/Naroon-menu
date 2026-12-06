@@ -2,7 +2,13 @@
 export type Toman = number;
 export type ISODateTime = string;
 export type OrderStatus =
-  "pending" | "preparing" | "ready" | "delivered" | "rejected" | "cancelled";
+  "pending" | "preparing" | "ready" | "out_for_delivery" | "delivered" | "rejected" | "cancelled";
+export type FulfillmentType = "dine_in" | "pickup" | "delivery";
+export const FULFILLMENT_LABELS: Record<FulfillmentType, string> = {
+  dine_in: "سرو در رستوران",
+  pickup: "بیرون‌بر",
+  delivery: "ارسال با پیک",
+};
 export type PaymentStatus = "unpaid" | "paid";
 export type StaffRole = "owner" | "cashier";
 
@@ -10,6 +16,7 @@ export const ORDER_STATUSES: readonly OrderStatus[] = [
   "pending",
   "preparing",
   "ready",
+  "out_for_delivery",
   "delivered",
   "rejected",
   "cancelled",
@@ -19,7 +26,8 @@ export const ORDER_STATUSES: readonly OrderStatus[] = [
 export const ORDER_TRANSITIONS: Readonly<Record<OrderStatus, readonly OrderStatus[]>> = {
   pending: ["preparing", "rejected", "cancelled"],
   preparing: ["ready", "cancelled"],
-  ready: ["delivered", "cancelled"],
+  ready: ["out_for_delivery", "delivered", "cancelled"],
+  out_for_delivery: ["delivered", "cancelled"],
   delivered: [],
   rejected: [],
   cancelled: [],
@@ -29,6 +37,7 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   pending: "در انتظار تأیید",
   preparing: "در حال آماده‌سازی",
   ready: "آمادهٔ تحویل",
+  out_for_delivery: "تحویل به پیک",
   delivered: "تحویل‌شده",
   rejected: "ردشده",
   cancelled: "لغوشده",
@@ -40,6 +49,13 @@ export interface RestaurantInfo {
   address: string;
   phone: string;
   currency: "TOMAN";
+  deliveryFee: Toman;
+}
+export interface UpdateRestaurantRequest {
+  deliveryFee: Toman;
+}
+export interface RestaurantResponse {
+  restaurant: RestaurantInfo;
 }
 
 export interface MenuCategory {
@@ -84,7 +100,12 @@ export interface CreateOrderItem {
 
 /** POST /api/orders, with Idempotency-Key UUID header. */
 export interface CreateOrderRequest {
-  tableId: string;
+  /** Omitted by legacy clients means dine_in. */
+  fulfillmentType?: FulfillmentType;
+  tableId?: string;
+  deliveryAddress?: string;
+  /** Required for delivery; a changed fee returns PRICE_CHANGED. */
+  expectedDeliveryFee?: Toman;
   items: CreateOrderItem[];
   note?: string;
 }
@@ -101,8 +122,12 @@ export interface OrderLine {
 export interface OrderReceipt {
   id: string;
   orderNumber: string;
-  tableId: string;
+  fulfillmentType: FulfillmentType;
+  tableId: string | null;
   tableName: string;
+  deliveryAddress: string | null;
+  customerPhone: string | null;
+  deliveryFee: Toman;
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   items: OrderLine[];
@@ -253,9 +278,61 @@ export type ApiErrorCode =
   | "IDEMPOTENCY_CONFLICT"
   | "VERSION_CONFLICT"
   | "INVALID_TRANSITION"
+  | "CUSTOMER_AUTH_REQUIRED"
+  | "INVALID_OTP"
+  | "OTP_EXPIRED"
+  | "SMS_UNAVAILABLE"
   | "CONFLICT"
   | "INTERNAL_ERROR";
 
 export interface ApiErrorResponse {
   error: { code: ApiErrorCode; message: string; requestId: string };
+}
+
+/** Customer identity is separate from staff identity and never grants admin access. */
+export interface CustomerUser {
+  id: string;
+  phone: string;
+  createdAt: ISODateTime;
+}
+export interface CustomerSessionResponse {
+  customer: CustomerUser | null;
+}
+export interface RequestOtpRequest {
+  phone: string;
+}
+export interface OtpChallengeResponse {
+  challengeId: string;
+  expiresAt: ISODateTime;
+  resendAt: ISODateTime;
+  /** Local delivery writes an ignored development outbox; no SMS is actually sent. */
+  delivery: "local" | "sms";
+}
+export interface VerifyOtpRequest {
+  challengeId: string;
+  code: string;
+}
+export interface CustomerOrdersResponse {
+  orders: OrderReceipt[];
+  nextCursor: string | null;
+}
+export interface CustomerNotification {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  status: OrderStatus;
+  message: string;
+  reason: string | null;
+  createdAt: ISODateTime;
+  readAt: ISODateTime | null;
+}
+export interface CustomerNotificationsResponse {
+  notifications: CustomerNotification[];
+  unreadCount: number;
+}
+/** POST /api/admin/uploads, multipart/form-data with a single field named file. */
+export interface ImageUploadResponse {
+  imageUrl: string;
+  width: number;
+  height: number;
 }

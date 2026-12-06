@@ -1,5 +1,11 @@
 import { expect, test } from "./fixtures";
-import { assertNoHorizontalOverflow, e2eOrigin, openMenu, placeThreeItemOrder } from "./helpers";
+import {
+  assertNoHorizontalOverflow,
+  authenticateCustomer,
+  e2eOrigin,
+  openMenu,
+  placeThreeItemOrder,
+} from "./helpers";
 
 test("customer places three items, selects a table and retains the receipt after reload", async ({
   page,
@@ -118,11 +124,15 @@ test("menu loading failure offers a working retry and does not claim success", a
 test("lost order response preserves the cart and retries the same order safely", async ({
   page,
 }) => {
+  await authenticateCustomer(page.request);
   const menu = await openMenu(page);
   const item = menu.items.find((item) => item.isAvailable)!;
   await page.getByRole("button", { name: `افزودن ${item.name}`, exact: true }).click();
   await page.getByRole("button", { name: /سبد شما/ }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "انتخاب میز و ثبت سفارش" }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "انتخاب روش دریافت و ثبت سفارش" })
+    .click();
   await page.getByRole("dialog").getByRole("combobox").selectOption(menu.tables[0].id);
   let savedId = "";
   let firstKey = "";

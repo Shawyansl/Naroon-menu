@@ -1,10 +1,27 @@
 "use client";
 /* eslint-disable @next/next/no-img-element */
-import { useEffect, useState } from "react";
-import { Check, Edit3, LayoutGrid, Plus, Search, UtensilsCrossed } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  Check,
+  Edit3,
+  ImagePlus,
+  LayoutGrid,
+  Plus,
+  Search,
+  Truck,
+  Upload,
+  UtensilsCrossed,
+} from "lucide-react";
 import { api, errorMessage, usePolling } from "@/lib/client";
 import { money, number } from "@/lib/format";
-import type { AdminCategory, AdminMenuItem, AdminMenuResponse, AdminTable } from "@/lib/contracts";
+import type {
+  AdminCategory,
+  AdminMenuItem,
+  AdminMenuResponse,
+  AdminTable,
+  ImageUploadResponse,
+  RestaurantResponse,
+} from "@/lib/contracts";
 import { Dialog, Empty, ErrorNotice, Loading } from "./ui";
 type Editor =
   | { type: "item"; value: AdminMenuItem | null }
@@ -17,6 +34,9 @@ export function AdminMenu() {
   const [editor, setEditor] = useState<Editor | null>(null);
   const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [imageReady, setImageReady] = useState(false);
+  const [feeBusy, setFeeBusy] = useState(false);
   const [toggling, setToggling] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
   const [notice, setNotice] = useState("");
@@ -31,20 +51,25 @@ export function AdminMenu() {
   }, [dirty]);
   function open(value: Editor) {
     setEditor(value);
+    setImageReady(value.type === "item" && !!value.value?.imageUrl);
     setDirty(false);
     setSaveError("");
   }
   function close() {
-    if (busy) return;
+    if (busy || uploading) return;
     if (dirty && !window.confirm("تغییرات ذخیره نشده‌اند. بدون ذخیره خارج می‌شوید؟")) return;
     setEditor(null);
     setDirty(false);
   }
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!editor || busy) return;
+    if (!editor || busy || uploading) return;
     const form = new FormData(event.currentTarget);
     const text = (name: string) => String(form.get(name) || "").trim();
+    if (editor.type === "item" && !text("imageUrl")) {
+      setSaveError("یک عکس برای غذا انتخاب و بارگذاری کنید.");
+      return;
+    }
     const common = {
       name: text("name"),
       sortOrder: Number(form.get("sortOrder") || 0),
@@ -86,6 +111,30 @@ export function AdminMenu() {
       setSaveError(errorMessage(err));
     } finally {
       setBusy(false);
+    }
+  }
+  async function saveDeliveryFee(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (feeBusy) return;
+    const form = new FormData(event.currentTarget);
+    const fee = Number(form.get("deliveryFee"));
+    if (!Number.isInteger(fee) || fee < 0 || fee > 100000000) {
+      setSaveError("هزینهٔ پیک را به تومان و بدون اعشار وارد کنید.");
+      return;
+    }
+    setFeeBusy(true);
+    setSaveError("");
+    try {
+      await api<RestaurantResponse>("/api/admin/restaurant", {
+        method: "PATCH",
+        body: JSON.stringify({ deliveryFee: fee }),
+      });
+      setNotice("هزینهٔ پیک ذخیره شد.");
+      refresh();
+    } catch (err) {
+      setSaveError(errorMessage(err));
+    } finally {
+      setFeeBusy(false);
     }
   }
   async function toggleStock(item: AdminMenuItem) {
@@ -164,6 +213,35 @@ export function AdminMenu() {
       {!data && !error ? <Loading /> : null}
       {data ? (
         <>
+          <form className="delivery-fee-settings" onSubmit={saveDeliveryFee}>
+            <span className="stat-icon">
+              <Truck size={23} />
+            </span>
+            <div>
+              <h2>ارسال با پیک</h2>
+              <p>این مبلغ پیش از ثبت سفارش به مشتری نمایش داده می‌شود.</p>
+            </div>
+            <label htmlFor="delivery-fee">
+              هزینهٔ پیک (تومان)
+              <input
+                key={data.restaurant.deliveryFee}
+                id="delivery-fee"
+                name="deliveryFee"
+                type="number"
+                dir="ltr"
+                inputMode="numeric"
+                min={0}
+                max={100000000}
+                step={1}
+                required
+                defaultValue={data.restaurant.deliveryFee}
+                disabled={feeBusy}
+              />
+            </label>
+            <button type="submit" className="button button-outline" disabled={feeBusy}>
+              {feeBusy ? "در حال ذخیره…" : "ذخیرهٔ هزینه"}
+            </button>
+          </form>
           {tab === "item" ? (
             <>
               <label className="search-field management-search">
@@ -391,18 +469,14 @@ export function AdminMenu() {
                     />
                   </div>
                 </div>
-                <label htmlFor="item-image">آدرس تصویر</label>
-                <input
-                  id="item-image"
-                  name="imageUrl"
-                  type="text"
-                  dir="ltr"
-                  maxLength={2048}
-                  required
-                  defaultValue={editor.value?.imageUrl || ""}
-                  placeholder="https://…"
+                <ImageUploader
+                  key={editor.value?.id || "new-image"}
+                  initialUrl={editor.value?.imageUrl || ""}
+                  disabled={busy}
+                  onBusy={setUploading}
+                  onReady={setImageReady}
+                  onChange={() => setDirty(true)}
                 />
-                <small>لینک HTTPS یا مسیر تصویر محلی مانند /images/pizza.jpg وارد کنید.</small>
                 <label htmlFor="item-tags">برچسب‌ها (اختیاری)</label>
                 <input
                   id="item-tags"
@@ -456,7 +530,11 @@ export function AdminMenu() {
             </div>
             {saveError ? <ErrorNotice message={saveError} /> : null}
             <div className="form-actions">
-              <button className="button button-primary" disabled={busy} type="submit">
+              <button
+                className="button button-primary"
+                disabled={busy || uploading || (editor.type === "item" && !imageReady)}
+                type="submit"
+              >
                 {busy ? (
                   "در حال ذخیره…"
                 ) : (
@@ -468,7 +546,7 @@ export function AdminMenu() {
               </button>
               <button
                 className="button button-outline"
-                disabled={busy}
+                disabled={busy || uploading}
                 type="button"
                 onClick={close}
               >
@@ -479,5 +557,129 @@ export function AdminMenu() {
         ) : null}
       </Dialog>
     </>
+  );
+}
+
+function ImageUploader({
+  initialUrl,
+  disabled,
+  onBusy,
+  onReady,
+  onChange,
+}: {
+  initialUrl: string;
+  disabled: boolean;
+  onBusy: (busy: boolean) => void;
+  onReady: (ready: boolean) => void;
+  onChange: () => void;
+}) {
+  const [imageUrl, setImageUrl] = useState(initialUrl);
+  const [preview, setPreview] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+  useEffect(
+    () => () => {
+      if (preview) URL.revokeObjectURL(preview);
+    },
+    [preview],
+  );
+  async function choose(file?: File) {
+    if (!file || busy || disabled) return;
+    setError("");
+    onReady(false);
+    if (file.size > 8 * 1024 * 1024) {
+      setError("حجم عکس باید حداکثر ۸ مگابایت باشد.");
+      if (input.current) input.current.value = "";
+      return;
+    }
+    if (!/\.(jpe?g|png|webp|gif|avif|heic|heif)$/i.test(file.name)) {
+      setError("یک فایل عکس با قالب JPG، PNG، WebP، GIF، AVIF یا HEIC انتخاب کنید.");
+      if (input.current) input.current.value = "";
+      return;
+    }
+    setPreview(URL.createObjectURL(file));
+    setBusy(true);
+    onBusy(true);
+    onChange();
+    try {
+      const body = new FormData();
+      body.append("file", file);
+      const result = await api<ImageUploadResponse>("/api/admin/uploads", { method: "POST", body });
+      if (alive.current) {
+        setImageUrl(result.imageUrl);
+        onReady(true);
+        setPreview("");
+      }
+    } catch (err) {
+      if (alive.current) {
+        setError(errorMessage(err));
+        setPreview("");
+      }
+    } finally {
+      if (alive.current) {
+        setBusy(false);
+        onBusy(false);
+        if (input.current) input.current.value = "";
+      }
+    }
+  }
+  return (
+    <div className="image-upload-field">
+      <label htmlFor="item-image-file">عکس غذا</label>
+      <input type="hidden" name="imageUrl" value={imageUrl} />
+      <div className={`image-upload-card ${busy ? "is-uploading" : ""}`} aria-busy={busy}>
+        <div className="image-upload-preview">
+          {preview || imageUrl ? (
+            <img src={preview || imageUrl} alt="پیش‌نمایش عکس غذا" width={160} height={120} />
+          ) : (
+            <ImagePlus size={32} strokeWidth={1.4} />
+          )}
+        </div>
+        <div>
+          <strong>
+            {busy
+              ? "در حال آماده‌کردن و بارگذاری عکس…"
+              : imageUrl
+                ? "عکس غذا آماده است"
+                : "از غذایتان عکس دارید؟"}
+          </strong>
+          <p>عکس را از گالری گوشی یا فایل‌های کامپیوتر انتخاب کنید.</p>
+          <label
+            className={`button button-outline ${busy || disabled ? "upload-disabled" : ""}`}
+            htmlFor="item-image-file"
+          >
+            <Upload size={16} />
+            {imageUrl ? "انتخاب عکس دیگر" : "انتخاب و بارگذاری عکس"}
+          </label>
+          <input
+            ref={input}
+            id="item-image-file"
+            className="file-input"
+            type="file"
+            accept="image/jpeg,image/png,image/webp,image/gif,image/avif,image/heic,image/heif,.heic,.heif"
+            onChange={(event) => void choose(event.target.files?.[0])}
+            disabled={disabled || busy}
+          />
+        </div>
+      </div>
+      <small>
+        حداکثر ۸ مگابایت؛ JPG، PNG، WebP، GIF، AVIF یا HEIC. عکس پس از بررسی برای منو بهینه می‌شود.
+      </small>
+      {busy ? (
+        <p className="upload-status" role="status">
+          <span className="spinner" />
+          تا پایان بارگذاری صبر کنید؛ سپس تغییرات غذا را ذخیره کنید.
+        </p>
+      ) : null}
+      {error ? <ErrorNotice message={error} /> : null}
+    </div>
   );
 }

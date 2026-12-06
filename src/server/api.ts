@@ -16,8 +16,15 @@ import {
 } from "./auth";
 import { endpoint, json, readJson, requireOrigin } from "./http";
 import { missing } from "./errors";
-import { createMenuRecord, readMenu, updateMenuRecord, type MenuEntity } from "./menu";
+import {
+  createMenuRecord,
+  readMenu,
+  updateMenuRecord,
+  updateRestaurant,
+  type MenuEntity,
+} from "./menu";
 import { createOrder, guestReceipt, listOrders, updateOrder } from "./orders";
+import { currentCustomer, requireCustomer } from "./customer";
 import { createStaff, listStaff, updateStaff } from "./staff";
 import {
   createCategorySchema,
@@ -30,6 +37,7 @@ import {
   updateCategorySchema,
   updateItemSchema,
   updateOrderSchema,
+  updateRestaurantSchema,
   updateTableSchema,
   updateUserSchema,
   uuidSchema,
@@ -42,19 +50,21 @@ export const getMenu = endpoint(async (request) => {
 });
 export const postOrder = endpoint(async (request) => {
   const body = parse(createOrderSchema, await readJson(request));
+  const customer = await requireCustomer(request);
   const guest = await requireGuest(request);
   const key = parse(uuidSchema, request.headers.get("idempotency-key"));
   await rateLimit(`order-network:${networkKey(request)}`, 120, 60);
   await rateLimit(`order-guest:${guest}`, 12, 60);
-  const result = await createOrder(guest, key, body);
+  const result = await createOrder(guest, key, body, customer.id);
   return json({ order: result.order }, result.replay ? 200 : 201);
 });
 export function getReceipt(id: string) {
   return endpoint(async (request) => {
     parse(uuidSchema, id);
     const guest = await guestId(request);
-    if (!guest) throw missing();
-    return json({ order: await guestReceipt(guest, id) });
+    const customer = await currentCustomer(request);
+    if (!guest && !customer) throw missing();
+    return json({ order: await guestReceipt(guest, id, customer?.id) });
   });
 }
 export const postLogin = endpoint(async (request) => {
@@ -82,7 +92,15 @@ export const getAdminOrders = endpoint(async (request) => {
     statusValue === null
       ? undefined
       : parse(
-          z.enum(["pending", "preparing", "ready", "delivered", "rejected", "cancelled"]),
+          z.enum([
+            "pending",
+            "preparing",
+            "ready",
+            "out_for_delivery",
+            "delivered",
+            "rejected",
+            "cancelled",
+          ]),
           statusValue,
         );
   const limit = parse(z.coerce.number().int().min(1).max(100), params.get("limit") ?? 50);
@@ -99,6 +117,11 @@ export function patchOrder(id: string) {
 export const getAdminMenu = endpoint(async (request) => {
   await requireStaff(request, true);
   return json(await readMenu(true));
+});
+export const patchRestaurant = endpoint(async (request) => {
+  await requireStaff(request, true);
+  const body = parse(updateRestaurantSchema, await readJson(request));
+  return json({ restaurant: await updateRestaurant(body.deliveryFee) });
 });
 const schemas = {
   category: { create: createCategorySchema, update: updateCategorySchema, key: "category" },

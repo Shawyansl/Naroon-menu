@@ -17,18 +17,29 @@ import {
   ShoppingBag,
   Sparkles,
   Trash2,
+  Truck,
   UtensilsCrossed,
   X,
 } from "lucide-react";
 import { api, ApiError, errorMessage } from "@/lib/client";
 import { money, number } from "@/lib/format";
-import type { CreateOrderRequest, MenuItem, MenuResponse, OrderResponse } from "@/lib/contracts";
+import {
+  FULFILLMENT_LABELS,
+  type FulfillmentType,
+  type CreateOrderRequest,
+  type MenuItem,
+  type MenuResponse,
+  type OrderResponse,
+} from "@/lib/contracts";
 import { Brand, Dialog, Empty, ErrorNotice, Loading, Quantity } from "./ui";
+import { CustomerActions, CustomerAlerts, useCustomer } from "./customer-session";
+import { CustomerLogin } from "./customer-login";
 
 type CartLine = { itemId: string; quantity: number; expectedUnitPrice: number };
-type Attempt = { key: string; body: CreateOrderRequest };
+type Attempt = { key: string; customerId: string; body: CreateOrderRequest };
 const CART_KEY = "narvan.cart.v1";
 const ATTEMPT_KEY = "narvan.pending-order.v1";
+const DRAFT_KEY = "narvan.checkout.v1";
 function validLine(value: unknown): value is CartLine {
   if (!value || typeof value !== "object") return false;
   const line = value as CartLine;
@@ -63,9 +74,19 @@ function readAttempt(): Attempt | null {
   try {
     const value = JSON.parse(sessionStorage.getItem(ATTEMPT_KEY) || "null");
     return value &&
+      typeof value.customerId === "string" &&
+      /^[0-9a-f-]{36}$/i.test(value.customerId) &&
       typeof value.key === "string" &&
       /^[0-9a-f-]{36}$/i.test(value.key) &&
-      typeof value.body?.tableId === "string" &&
+      ["dine_in", "pickup", "delivery"].includes(value.body?.fulfillmentType || "dine_in") &&
+      ((value.body.fulfillmentType || "dine_in") !== "dine_in" ||
+        typeof value.body.tableId === "string") &&
+      (value.body.fulfillmentType !== "delivery" ||
+        (typeof value.body.deliveryAddress === "string" &&
+          value.body.deliveryAddress.trim().length >= 10 &&
+          value.body.deliveryAddress.length <= 500 &&
+          Number.isInteger(value.body.expectedDeliveryFee) &&
+          value.body.expectedDeliveryFee >= 0)) &&
       Array.isArray(value.body?.items) &&
       value.body.items.length > 0 &&
       value.body.items.length <= 30 &&
@@ -82,6 +103,7 @@ const hero =
   "https://images.unsplash.com/photo-1555939594-58d7cb561ad1?auto=format&fit=crop&w=1800&q=85";
 export function RestaurantMenu() {
   const router = useRouter();
+  const { customer, loading: customerLoading, sessionError, refreshSession } = useCustomer();
   const [menu, setMenu] = useState<MenuResponse | null>(null);
   const [loadError, setLoadError] = useState("");
   const [cart, setCart] = useState<CartLine[]>([]);
@@ -94,17 +116,64 @@ export function RestaurantMenu() {
   const [cartOpen, setCartOpen] = useState(false);
   const [checkout, setCheckout] = useState(false);
   const [table, setTable] = useState("");
+  const [fulfillment, setFulfillment] = useState<FulfillmentType>("dine_in");
+  const [address, setAddress] = useState("");
+  const [deliveryQuote, setDeliveryQuote] = useState<number | null>(null);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [orderError, setOrderError] = useState("");
   const [announcement, setAnnouncement] = useState("");
-  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const [storedAttempt, setAttempt] = useState<Attempt | null>(null);
+  const attempt = storedAttempt?.customerId === customer?.id ? storedAttempt : null;
+  const blockedPending = !!storedAttempt && !attempt;
+  const [checkoutScope, setCheckoutScope] = useState<string | null | undefined>(undefined);
+  const identity = customer?.id || null;
+  // Reset private draft state before painting a different account. Matching pending
+  // requests retain their UUID and body so a lost response cannot create duplicates.
+  if (hydrated && !customerLoading && checkoutScope !== identity) {
+    setCheckoutScope(identity);
+    if (checkoutScope !== undefined && checkoutScope !== null) {
+      setAddress("");
+      setNote("");
+      setTable("");
+      setFulfillment("dine_in");
+      setOrderError("");
+    }
+    if (storedAttempt && storedAttempt.customerId === identity) {
+      setCart(storedAttempt.body.items);
+      setCartOpen(true);
+      setCheckout(true);
+      setTable(storedAttempt.body.tableId || "");
+      setFulfillment(storedAttempt.body.fulfillmentType || "dine_in");
+      setAddress(storedAttempt.body.deliveryAddress || "");
+      setNote(storedAttempt.body.note || "");
+      if (storedAttempt.body.expectedDeliveryFee !== undefined)
+        setDeliveryQuote(storedAttempt.body.expectedDeliveryFee);
+      setOrderError(
+        "پاسخ سفارش قبلی هنوز مشخص نیست. «بررسی و تلاش مجدد» را بزنید؛ سفارش تکراری ثبت نمی‌شود.",
+      );
+    } else if (checkoutScope === undefined) {
+      try {
+        const draft = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || "null");
+        if (draft?.version === 1 && draft.customerId === identity) {
+          if (["dine_in", "pickup", "delivery"].includes(draft.fulfillment))
+            setFulfillment(draft.fulfillment);
+          if (typeof draft.table === "string") setTable(draft.table.slice(0, 100));
+          if (typeof draft.address === "string") setAddress(draft.address.slice(0, 500));
+          if (typeof draft.note === "string") setNote(draft.note.slice(0, 500));
+        }
+      } catch {
+        /* Optional, account-scoped session draft. */
+      }
+    }
+  }
   const sending = useRef(false);
   const loadMenu = useCallback(async () => {
     setLoadError("");
     try {
       const response = await api<MenuResponse>("/api/menu");
       setMenu(response);
+      setDeliveryQuote((current) => (current === null ? response.restaurant.deliveryFee : current));
       return response;
     } catch (error) {
       setLoadError(errorMessage(error));
@@ -115,17 +184,8 @@ export function RestaurantMenu() {
     // Browser persistence is restored after hydration to keep server and first client output identical.
     const pending = readAttempt();
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setCart(pending ? pending.body.items : readCart());
+    setCart(readCart());
     setAttempt(pending);
-    if (pending) {
-      setCartOpen(true);
-      setCheckout(true);
-      setTable(pending.body.tableId);
-      setNote(pending.body.note || "");
-      setOrderError(
-        "پاسخ سفارش قبلی هنوز مشخص نیست. «بررسی و تلاش مجدد» را بزنید؛ سفارش تکراری ثبت نمی‌شود.",
-      );
-    }
     const selected = new URLSearchParams(location.search).get("category");
     if (selected) setCategory(selected);
     setHydrated(true);
@@ -140,9 +200,42 @@ export function RestaurantMenu() {
       }
     }
   }, [cart, hydrated]);
+  useEffect(() => {
+    if (!hydrated || customerLoading || checkoutScope !== identity || storedAttempt) return;
+    try {
+      sessionStorage.setItem(
+        DRAFT_KEY,
+        JSON.stringify({ version: 1, customerId: identity, fulfillment, table, address, note }),
+      );
+    } catch {
+      /* Session-only draft remains usable in memory. */
+    }
+  }, [
+    hydrated,
+    customerLoading,
+    checkoutScope,
+    identity,
+    storedAttempt,
+    fulfillment,
+    table,
+    address,
+    note,
+  ]);
   const itemMap = new Map(menu?.items.map((item) => [item.id, item]));
   const count = cart.reduce((total, line) => total + line.quantity, 0);
-  const total = cart.reduce((sum, line) => sum + line.quantity * line.expectedUnitPrice, 0);
+  const subtotal = cart.reduce((sum, line) => sum + line.quantity * line.expectedUnitPrice, 0);
+  const deliveryFee = fulfillment === "delivery" ? (deliveryQuote ?? 0) : 0;
+  const total = subtotal + deliveryFee;
+  const feeChanged =
+    fulfillment === "delivery" &&
+    deliveryQuote !== null &&
+    menu?.restaurant.deliveryFee !== deliveryQuote;
+  const fulfillmentValid =
+    fulfillment === "dine_in"
+      ? !!menu?.tables.some((value) => value.id === table)
+      : fulfillment === "delivery"
+        ? address.trim().length >= 10 && address.trim().length <= 500 && deliveryQuote !== null
+        : true;
   const changes = cart.filter((line) => {
     const item = itemMap.get(line.itemId);
     return !item || !item.isAvailable || item.price !== line.expectedUnitPrice;
@@ -186,6 +279,7 @@ export function RestaurantMenu() {
     setOrderError("");
   }
   function acceptChanges() {
+    if (menu) setDeliveryQuote(menu.restaurant.deliveryFee);
     setCart((current) =>
       current.flatMap((line) => {
         const item = itemMap.get(line.itemId);
@@ -205,12 +299,13 @@ export function RestaurantMenu() {
   }
   async function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (sending.current || !menu) return;
-    if (
-      !attempt &&
-      (changes.length || !cart.length || !menu.tables.some((value) => value.id === table))
-    ) {
-      setOrderError("میز و تغییرات سبد را بررسی کنید.");
+    if (sending.current || !menu || blockedPending) return;
+    if (!customer) {
+      setOrderError("برای ثبت سفارش، ابتدا شمارهٔ موبایل خود را تأیید کنید.");
+      return;
+    }
+    if (!attempt && (changes.length || feeChanged || !cart.length || !fulfillmentValid)) {
+      setOrderError("روش دریافت، اطلاعات لازم و تغییرات سبد را بررسی کنید.");
       return;
     }
     sending.current = true;
@@ -218,8 +313,13 @@ export function RestaurantMenu() {
     setOrderError("");
     const request = attempt || {
       key: crypto.randomUUID(),
+      customerId: customer.id,
       body: {
-        tableId: table,
+        fulfillmentType: fulfillment,
+        ...(fulfillment === "dine_in" ? { tableId: table } : {}),
+        ...(fulfillment === "delivery"
+          ? { deliveryAddress: address.trim(), expectedDeliveryFee: deliveryFee }
+          : {}),
         items: cart.map((line) => ({ ...line })),
         ...(note.trim() ? { note: note.trim() } : {}),
       },
@@ -233,8 +333,13 @@ export function RestaurantMenu() {
       });
       saveAttempt(null);
       setCart([]);
+      setAddress("");
+      setNote("");
+      setTable("");
+      setFulfillment("dine_in");
       try {
         localStorage.removeItem(CART_KEY);
+        sessionStorage.removeItem(DRAFT_KEY);
       } catch {
         /* optional browser persistence */
       }
@@ -244,6 +349,7 @@ export function RestaurantMenu() {
         !(error instanceof ApiError) ||
         error.status === 0 ||
         error.status === 429 ||
+        (error instanceof ApiError && error.code === "CUSTOMER_AUTH_REQUIRED") ||
         error.status >= 500;
       if (!uncertain) saveAttempt(null);
       setOrderError(
@@ -304,6 +410,18 @@ export function RestaurantMenu() {
             );
           })}
         </div>
+        {fulfillment === "delivery" ? (
+          <div className="fee-breakdown">
+            <div>
+              <span>جمع غذاها</span>
+              <strong>{money(subtotal)}</strong>
+            </div>
+            <div>
+              <span>هزینهٔ پیک</span>
+              <strong>{money(deliveryFee)}</strong>
+            </div>
+          </div>
+        ) : null}
         <div className="cart-total">
           <span>جمع سفارش</span>
           <strong>{money(total)}</strong>
@@ -324,18 +442,22 @@ export function RestaurantMenu() {
         <nav className="desktop-nav" aria-label="ناوبری اصلی">
           <a href="#menu">منوی غذا</a>
           <a href="#about">دربارهٔ نارون</a>
-          <span className="nav-dot" /> <span>سرو در رستوران</span>
+          <span className="nav-dot" /> <span>سرو در رستوران · بیرون‌بر · پیک</span>
         </nav>
-        <button
-          className="button button-outline header-cart"
-          aria-label={`سبد شما، ${number(count)} قلم`}
-          onClick={() => setCartOpen(true)}
-        >
-          <ShoppingBag size={18} />
-          <span>سبد شما</span>
-          <span className="count-bubble">{number(count)}</span>
-        </button>
+        <div className="public-header-actions">
+          <CustomerActions />
+          <button
+            className="button button-outline header-cart"
+            aria-label={`سبد شما، ${number(count)} قلم`}
+            onClick={() => setCartOpen(true)}
+          >
+            <ShoppingBag size={18} />
+            <span>سبد شما</span>
+            <span className="count-bubble">{number(count)}</span>
+          </button>
+        </div>
       </header>
+      <CustomerAlerts />
       <main id="main">
         <section className="hero container">
           <div className="hero-copy">
@@ -358,7 +480,7 @@ export function RestaurantMenu() {
             </a>
             <div className="hero-detail">
               <span>
-                <UtensilsCrossed size={17} /> سفارش آسان از سر میز
+                <UtensilsCrossed size={17} /> سه روش برای دریافت سفارش
               </span>
               <i />
               <span>پرداخت حضوری</span>
@@ -586,7 +708,7 @@ export function RestaurantMenu() {
                         setCartOpen(true);
                       }}
                     >
-                      انتخاب میز و ثبت سفارش <ArrowLeft size={18} />
+                      انتخاب روش دریافت و ثبت سفارش <ArrowLeft size={18} />
                     </button>
                   ) : null}
                   <p className="subtle center">با خیال راحت انتخاب کنید.</p>
@@ -698,7 +820,7 @@ export function RestaurantMenu() {
       >
         <form onSubmit={submit}>
           {cartContents()}
-          {changes.length && !attempt ? (
+          {(changes.length > 0 || feeChanged) && !attempt ? (
             <div className="notice warning-notice">
               <strong>منو تغییر کرده؛ لطفاً بررسی کنید.</strong>
               {changes.map((line) => {
@@ -712,35 +834,118 @@ export function RestaurantMenu() {
                   </p>
                 );
               })}
+              {feeChanged ? (
+                <p>
+                  هزینهٔ جدید پیک {money(menu?.restaurant.deliveryFee || 0)} (قبلی{" "}
+                  {money(deliveryQuote || 0)})
+                </p>
+              ) : null}
               <button className="button button-outline" type="button" onClick={acceptChanges}>
                 <Check size={17} /> پذیرش تغییرات سبد
               </button>
             </div>
           ) : null}
+          {checkout && blockedPending ? (
+            <div className="notice warning-notice" role="alert">
+              یک سفارش با نتیجهٔ نامشخص برای حساب دیگری در این مرورگر وجود دارد. برای بررسی امن آن،
+              با همان حساب وارد شوید. تا مشخص‌شدن نتیجه، سفارش تازه ثبت نمی‌شود.
+            </div>
+          ) : null}
           {checkout && cart.length ? (
             <fieldset disabled={busy || !!attempt} className="checkout-fields">
-              <label htmlFor="table">
-                میز شما کدام است؟ <span aria-hidden="true">*</span>
-              </label>
-              <select
-                required
-                id="table"
-                value={table}
-                onChange={(event) => {
-                  setTable(event.target.value);
-                  setOrderError("");
-                }}
-              >
-                <option value="">میز خود را انتخاب کنید</option>
-                {menu?.tables.map((value) => (
-                  <option value={value.id} key={value.id}>
-                    {value.name}
-                  </option>
-                ))}
-              </select>
-              {!menu?.tables.length ? (
-                <p className="form-error">فعلاً امکان ثبت سفارش نیست؛ با صندوق هماهنگ کنید.</p>
-              ) : null}
+              <legend>سفارش را چطور دریافت می‌کنید؟</legend>
+              <div className="fulfillment-options">
+                {(["dine_in", "pickup", "delivery"] as const).map((value) => {
+                  const Icon =
+                    value === "dine_in"
+                      ? UtensilsCrossed
+                      : value === "pickup"
+                        ? ShoppingBag
+                        : Truck;
+                  return (
+                    <label
+                      className={`fulfillment-option ${fulfillment === value ? "is-selected" : ""}`}
+                      key={value}
+                    >
+                      <input
+                        type="radio"
+                        name="fulfillment"
+                        value={value}
+                        checked={fulfillment === value}
+                        onChange={() => {
+                          setFulfillment(value);
+                          setOrderError("");
+                        }}
+                      />
+                      <Icon size={21} />
+                      <strong>{FULFILLMENT_LABELS[value]}</strong>
+                      <small>
+                        {value === "dine_in"
+                          ? "انتخاب میز"
+                          : value === "pickup"
+                            ? "دریافت از صندوق"
+                            : `پیک · ${money(deliveryQuote ?? menu?.restaurant.deliveryFee ?? 0)}`}
+                      </small>
+                    </label>
+                  );
+                })}
+              </div>
+              {fulfillment === "dine_in" ? (
+                <>
+                  <label htmlFor="table">
+                    میز شما کدام است؟ <span aria-hidden="true">*</span>
+                  </label>
+                  <select
+                    required
+                    id="table"
+                    value={table}
+                    onChange={(event) => {
+                      setTable(event.target.value);
+                      setOrderError("");
+                    }}
+                  >
+                    <option value="">میز خود را انتخاب کنید</option>
+                    {menu?.tables.map((value) => (
+                      <option value={value.id} key={value.id}>
+                        {value.name}
+                      </option>
+                    ))}
+                  </select>
+                  {!menu?.tables.length ? (
+                    <p className="form-error">
+                      فعلاً میز فعالی وجود ندارد؛ با صندوق هماهنگ کنید یا روش دریافت را تغییر دهید.
+                    </p>
+                  ) : null}
+                </>
+              ) : fulfillment === "delivery" ? (
+                <>
+                  <label htmlFor="delivery-address">
+                    آدرس کامل تحویل <span aria-hidden="true">*</span>
+                  </label>
+                  <textarea
+                    id="delivery-address"
+                    autoComplete="street-address"
+                    required
+                    minLength={10}
+                    maxLength={500}
+                    rows={3}
+                    value={address}
+                    onChange={(event) => {
+                      setAddress(event.target.value);
+                      setOrderError("");
+                    }}
+                    placeholder="محله، خیابان، کوچه، پلاک، طبقه و واحد"
+                  />
+                  <small className="subtle">
+                    شمارهٔ موبایل تأییدشدهٔ حساب برای هماهنگی تحویل استفاده می‌شود.
+                  </small>
+                </>
+              ) : (
+                <div className="notice pickup-notice">
+                  <ShoppingBag size={18} />
+                  <p>بعد از آماده‌شدن سفارش، آن را از صندوق رستوران دریافت کنید.</p>
+                </div>
+              )}
               <label htmlFor="order-note">
                 توضیح برای سفارش <span className="subtle">(اختیاری)</span>
               </label>
@@ -755,18 +960,41 @@ export function RestaurantMenu() {
               <small className="subtle">{number(note.length)} از ۵۰۰ نویسه</small>
             </fieldset>
           ) : null}
+          {checkout && cart.length > 0 && !customer ? (
+            <div className="checkout-login-step">
+              {customerLoading ? (
+                <Loading label="در حال بررسی حساب شما…" />
+              ) : (
+                <>
+                  {sessionError ? (
+                    <ErrorNotice message={sessionError} retry={() => void refreshSession()} />
+                  ) : null}
+                  <CustomerLogin embedded onSuccess={() => setOrderError("")} />
+                </>
+              )}
+            </div>
+          ) : null}
+          {checkout && customer ? (
+            <p className="customer-verified">
+              <Check size={16} /> شمارهٔ موبایل شما تأیید شده است؛ سفارش در حساب شما ذخیره می‌شود.
+            </p>
+          ) : null}
           {orderError ? <ErrorNotice message={orderError} /> : null}
           {cart.length ? (
             <div className="checkout-action">
               <p>
                 <ShieldCheck size={16} />
-                پرداخت پس از ثبت سفارش، نزد صندوق انجام می‌شود.
+                {fulfillment === "delivery"
+                  ? "پرداخت حضوری هنگام تحویل سفارش انجام می‌شود."
+                  : "پرداخت پس از ثبت سفارش، نزد صندوق انجام می‌شود."}
               </p>
               {checkout ? (
                 <>
                   <div className="checkout-summary">
                     <span>
-                      {chooseTable?.name || (attempt ? "میز سفارش قبلی" : "میز انتخاب نشده")}
+                      {fulfillment === "dine_in"
+                        ? chooseTable?.name || "میز انتخاب نشده"
+                        : FULFILLMENT_LABELS[fulfillment]}
                     </span>
                     <strong>{money(total)}</strong>
                   </div>
@@ -774,7 +1002,11 @@ export function RestaurantMenu() {
                     className="button button-primary full-width"
                     type="submit"
                     disabled={
-                      busy || (!attempt && (!table || !menu?.tables.length || changes.length > 0))
+                      busy ||
+                      blockedPending ||
+                      !customer ||
+                      customerLoading ||
+                      (!attempt && (!fulfillmentValid || feeChanged || changes.length > 0))
                     }
                   >
                     {busy ? (
@@ -796,7 +1028,7 @@ export function RestaurantMenu() {
                   type="button"
                   onClick={() => setCheckout(true)}
                 >
-                  انتخاب میز و ثبت سفارش <ArrowLeft size={18} />
+                  انتخاب روش دریافت و ثبت سفارش <ArrowLeft size={18} />
                 </button>
               )}
             </div>

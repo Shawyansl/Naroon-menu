@@ -2,9 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import {
   ORDER_TRANSITIONS,
+  ORDER_STATUS_LABELS,
+  FULFILLMENT_LABELS,
   type AdminOrder,
   type AdminOrdersResponse,
   type CreateOrderRequest,
+  type FulfillmentType,
   type OrderReceipt,
   type OrderStatus,
   type StaffUser,
@@ -12,14 +15,21 @@ import {
 } from "../lib/contracts";
 import { transaction } from "./db";
 import { ApiError, invalid, missing } from "./errors";
-import { parse, uuidSchema } from "./validation";
+import { createOrderSchema, parse, uuidSchema } from "./validation";
 
 const iso = (value: unknown) => new Date(value as string | Date).toISOString();
 export function orderBodyHash(body: CreateOrderRequest): string {
   // Normalize field order and line order while retaining every semantic input.
   const normalized = {
-    tableId: body.tableId,
-    note: body.note || "",
+    // Keep dine-in hashes compatible with persisted keys from before fulfillment modes.
+    ...((body.fulfillmentType || "dine_in") === "dine_in"
+      ? { tableId: body.tableId }
+      : {
+          fulfillmentType: body.fulfillmentType,
+          deliveryAddress: body.deliveryAddress?.trim() || null,
+          expectedDeliveryFee: body.expectedDeliveryFee ?? null,
+        }),
+    note: body.note?.trim() || "",
     items: [...body.items]
       .sort((a, b) => a.itemId.localeCompare(b.itemId))
       .map((item) => ({
@@ -52,8 +62,12 @@ async function readOrder(
   return {
     id: row.id,
     orderNumber: String(row.order_number).padStart(4, "0"),
+    fulfillmentType: row.fulfillment_type,
     tableId: row.table_id,
     tableName: row.table_name,
+    deliveryAddress: row.delivery_address,
+    customerPhone: row.customer_phone,
+    deliveryFee: Number(row.delivery_fee),
     status: row.status,
     paymentStatus: row.payment_status,
     note: row.note,
@@ -91,7 +105,10 @@ export async function createOrder(
   guest: string,
   key: string,
   body: CreateOrderRequest,
+  customerId?: string,
 ): Promise<{ order: OrderReceipt; replay: boolean }> {
+  body = parse(createOrderSchema, body);
+  const fulfillmentType = body.fulfillmentType || "dine_in";
   const bodyHash = orderBodyHash(body);
   return transaction(async (client) => {
     // Serializes identical keys before checking, including across workers/processes.
@@ -99,10 +116,11 @@ export async function createOrder(
       `order:${guest}:${key}`,
     ]);
     const prior = await client.query(
-      "SELECT body_hash,order_id FROM order_idempotency WHERE guest_id=$1 AND key=$2",
+      "SELECT i.body_hash,i.order_id,o.customer_id FROM order_idempotency i JOIN orders o ON o.id=i.order_id WHERE i.guest_id=$1 AND i.key=$2",
       [guest, key],
     );
     if (prior.rows[0]) {
+      if (prior.rows[0].customer_id && prior.rows[0].customer_id !== customerId) throw missing();
       if (prior.rows[0].body_hash !== bodyHash)
         throw new ApiError(
           409,
@@ -111,11 +129,35 @@ export async function createOrder(
         );
       return { order: receipt(await readOrder(client, prior.rows[0].order_id)), replay: true };
     }
-    const table = (
-      await client.query("SELECT * FROM restaurant_tables WHERE id=$1 FOR SHARE", [body.tableId])
-    ).rows[0];
-    if (!table?.is_active)
+    const table =
+      fulfillmentType === "dine_in"
+        ? (
+            await client.query("SELECT * FROM restaurant_tables WHERE id=$1 FOR SHARE", [
+              body.tableId,
+            ])
+          ).rows[0]
+        : null;
+    if (fulfillmentType === "dine_in" && !table?.is_active)
       throw new ApiError(409, "TABLE_UNAVAILABLE", "میز انتخاب‌شده در دسترس نیست.");
+    const restaurant =
+      fulfillmentType === "delivery"
+        ? (await client.query("SELECT delivery_fee FROM restaurant WHERE singleton FOR SHARE"))
+            .rows[0]
+        : null;
+    if (fulfillmentType === "delivery" && !restaurant)
+      throw new Error("Restaurant has not been seeded");
+    const deliveryFee = fulfillmentType === "delivery" ? restaurant.delivery_fee : 0;
+    if (fulfillmentType === "delivery" && deliveryFee !== body.expectedDeliveryFee)
+      throw new ApiError(
+        409,
+        "PRICE_CHANGED",
+        "هزینهٔ پیک تغییر کرده است. مبلغ جدید را بررسی کنید.",
+      );
+    const customer = customerId
+      ? (await client.query("SELECT phone FROM customers WHERE id=$1 FOR SHARE", [customerId]))
+          .rows[0]
+      : null;
+    if (customerId && !customer) throw missing();
     const ids = body.items.map((item) => item.itemId).sort();
     // Lock categories before items consistently so owner edits cannot invalidate a checked menu snapshot.
     const categoryIds = (
@@ -139,7 +181,7 @@ export async function createOrder(
       )
     ).rows;
     const menu = new Map(items.map((item) => [item.id, item]));
-    let total = 0;
+    let subtotal = 0;
     const lines = body.items.map((input) => {
       const item = menu.get(input.itemId);
       if (!item?.is_active || !item.is_available || !activeCategories.has(item.category_id)) {
@@ -156,14 +198,30 @@ export async function createOrder(
           "قیمت یکی از اقلام تغییر کرده است. مبلغ جدید را بررسی کنید.",
         );
       const lineTotal = item.price * input.quantity;
-      total += lineTotal;
+      subtotal += lineTotal;
       return { ...input, name: item.name, unitPrice: item.price, lineTotal };
     });
-    if (!Number.isSafeInteger(total) || total < 1 || total > 60_000_000_000) throw invalid();
+    if (!Number.isSafeInteger(subtotal) || subtotal < 1 || subtotal > 60_000_000_000)
+      throw invalid();
+    const total = subtotal + deliveryFee;
     const id = randomUUID();
     await client.query(
-      `INSERT INTO orders(id,guest_id,table_id,table_name,subtotal,total,note) VALUES($1,$2,$3,$4,$5,$5,$6)`,
-      [id, guest, table.id, table.name, total, body.note || ""],
+      `INSERT INTO orders(id,guest_id,table_id,table_name,subtotal,total,note,customer_id,fulfillment_type,delivery_address,delivery_fee,customer_phone)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [
+        id,
+        guest,
+        table?.id || null,
+        table?.name || FULFILLMENT_LABELS[fulfillmentType],
+        subtotal,
+        total,
+        body.note || "",
+        customerId || null,
+        fulfillmentType,
+        body.deliveryAddress || null,
+        deliveryFee,
+        customer?.phone || null,
+      ],
     );
     for (const [position, line] of lines.entries()) {
       await client.query(
@@ -183,19 +241,28 @@ export async function createOrder(
     return { order: receipt(await readOrder(client, id)), replay: false };
   });
 }
-export async function guestReceipt(guest: string, id: string): Promise<OrderReceipt> {
+export async function guestReceipt(
+  guest: string | null,
+  id: string,
+  customerId?: string | null,
+): Promise<OrderReceipt> {
   return transaction(async (client) => {
     await client.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    const found = await client.query("SELECT id FROM orders WHERE id=$1 AND guest_id=$2", [
-      id,
-      guest,
-    ]);
+    const found = await client.query(
+      "SELECT id FROM orders WHERE id=$1 AND ((customer_id IS NOT NULL AND customer_id=$3) OR (customer_id IS NULL AND guest_id=$2))",
+      [id, guest, customerId || null],
+    );
     if (!found.rows[0]) throw missing();
     return receipt(await readOrder(client, id));
   });
 }
 export function assertOrderChange(
-  current: { status: OrderStatus; paymentStatus: string; version: number },
+  current: {
+    status: OrderStatus;
+    paymentStatus: string;
+    version: number;
+    fulfillmentType?: FulfillmentType;
+  },
   input: UpdateOrderRequest,
 ): boolean {
   if (current.version !== input.expectedVersion)
@@ -214,6 +281,7 @@ export function assertOrderChange(
   if (input.status === current.status) return false;
   if (
     !ORDER_TRANSITIONS[current.status].includes(input.status) ||
+    (input.status === "out_for_delivery" && current.fulfillmentType !== "delivery") ||
     (current.paymentStatus === "paid" && ["cancelled", "rejected"].includes(input.status))
   ) {
     throw new ApiError(409, "INVALID_TRANSITION", "این تغییر وضعیت برای سفارش مجاز نیست.");
@@ -230,7 +298,12 @@ export async function updateOrder(
       .rows[0];
     if (!current) throw missing();
     const change = assertOrderChange(
-      { status: current.status, paymentStatus: current.payment_status, version: current.version },
+      {
+        status: current.status,
+        paymentStatus: current.payment_status,
+        version: current.version,
+        fulfillmentType: current.fulfillment_type,
+      },
       input,
     );
     if (change) {
@@ -243,6 +316,20 @@ export async function updateOrder(
         await client.query(
           "UPDATE orders SET payment_status='paid',paid_at=clock_timestamp(),updated_at=clock_timestamp(),version=version+1 WHERE id=$1 AND version=$2",
           [id, input.expectedVersion],
+        );
+      }
+      if (input.action === "status" && current.customer_id) {
+        await client.query(
+          `INSERT INTO customer_notifications(id,customer_id,order_id,status,message,reason)
+          VALUES($1,$2,$3,$4,$5,$6)`,
+          [
+            randomUUID(),
+            current.customer_id,
+            id,
+            input.status,
+            `سفارش ${String(current.order_number).padStart(4, "0")} ${ORDER_STATUS_LABELS[input.status]} است.`,
+            input.reason || null,
+          ],
         );
       }
       await client.query(
@@ -265,9 +352,14 @@ export async function listOrders(options: {
   status?: OrderStatus;
   limit: number;
   cursor?: string;
+  customerId?: string;
 }): Promise<AdminOrdersResponse> {
   const values: unknown[] = [];
   const conditions: string[] = [];
+  if (options.customerId) {
+    values.push(options.customerId);
+    conditions.push(`customer_id=$${values.length}`);
+  }
   if (options.status) {
     values.push(options.status);
     conditions.push(`status=$${values.length}`);
@@ -312,4 +404,12 @@ export async function listOrders(options: {
         : null;
     return { orders, nextCursor };
   });
+}
+
+export async function listCustomerOrders(
+  customerId: string,
+  options: { limit: number; cursor?: string },
+) {
+  const result = await listOrders({ ...options, customerId });
+  return { orders: result.orders.map(receipt), nextCursor: result.nextCursor };
 }
