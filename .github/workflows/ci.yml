@@ -29,8 +29,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       TEST_DATABASE_URL: postgresql://ci:disposable-ci-database@127.0.0.1:5432/narvan_test
-      DATABASE_URL: postgresql://ci:disposable-ci-database@127.0.0.1:5432/narvan_test
-      APP_ORIGIN: http://127.0.0.1:3001
+      APP_ORIGIN: http://127.0.0.1:3107
       SEED_OWNER_USERNAME: ci-owner
       SEED_OWNER_DISPLAY_NAME: مدیر تست
       PLAYWRIGHT_BROWSERS_PATH: .local/browsers
@@ -47,6 +46,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run format:check
       - run: npm test
       - run: npm run build
       - run: npx playwright install --with-deps chromium

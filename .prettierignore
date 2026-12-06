@@ -1,0 +1,17 @@
+node_modules/
+.next/
+.next-*/
+.local/
+.git/
+.aws/
+.agents/
+.codex/
+.env*
+!.env.example
+next-env.d.ts
+package-lock.json
+output/
+test-results/
+playwright-report/
+coverage/
+db/migrations/

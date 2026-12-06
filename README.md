@@ -4,7 +4,7 @@
 
 ## اجرا در محیط توسعه
 
-Node.js 22 یا بالاتر و PostgreSQL 16 لازم است. وابستگی‌ها با npm و `package-lock.json` ثبت شده‌اند.
+Node.js 22.9 یا بالاتر و PostgreSQL 16 لازم است. وابستگی‌ها با npm و `package-lock.json` ثبت شده‌اند.
 
 ```bash
 npm ci
@@ -46,13 +46,17 @@ npm run build
 npm run test:e2e
 ```
 
-آزمون دیتابیس و مرورگر فقط با `TEST_DATABASE_URL` جدا اجرا می‌شوند. مرورگر Chromium لازم است؛ در نصب محلی پروژه از مسیر `.local/browsers` استفاده می‌شود. نصب پس از اجازه:
+آزمون دیتابیس و مرورگر فقط با `TEST_DATABASE_URL` جدا اجرا می‌شوند. اگر Google Chrome در `/usr/bin/google-chrome` موجود باشد، تست محلی از آن استفاده می‌کند. در غیر این صورت Chromium لازم است و در مسیر `.local/browsers` نصب می‌شود. نصب پس از اجازه:
 
 ```bash
 PLAYWRIGHT_BROWSERS_PATH=.local/browsers npx playwright install chromium
 ```
 
 تست‌ها، داده‌های دیتابیس تست را تغییر می‌دهند. از دیتابیس مشتری یا محیط عملیاتی برای تست استفاده نکنید.
+
+پورت پیش‌فرض سرور تست 3107 و قابل تنظیم با `E2E_PORT` است. تست‌ها از خروجی مستقل `.next-e2e` استفاده می‌کنند. برای ساخت production هم‌زمان با پیش‌نمایش، `NEXT_DIST_DIR=.next-build npm run build` و برای اجرای همان خروجی، `NEXT_DIST_DIR=.next-build npm start` را اجرا کنید. فایل `next-env.d.ts` و انواع routeها خودکار تولید می‌شوند؛ `typecheck` ابتدا `next typegen` را اجرا می‌کند.
+
+قالب‌بندی: `npm run format`؛ بررسی قالب: `npm run format:check`.
 
 ## Git و همکاری
 
