@@ -9,6 +9,7 @@ output/
 .env*
 !.env.example
 .aws/
+.local/
 *.log
 *.tsbuildinfo
 .DS_Store
