@@ -5,15 +5,82 @@ services:
     environment:
       POSTGRES_DB: restaurant
       POSTGRES_USER: restaurant
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a unique POSTGRES_PASSWORD in your shell}
-    ports:
-      - "127.0.0.1:5432:5432"
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run node scripts/docker-setup.mjs first}
     volumes:
       - restaurant-db:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U restaurant -d restaurant"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  db-init:
+    build:
+      context: .
+      target: tooling
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:22-bookworm-slim}
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://restaurant:${POSTGRES_PASSWORD:?Run node scripts/docker-setup.mjs first}@db:5432/restaurant
+      SEED_OWNER_USERNAME: ${SEED_OWNER_USERNAME:?Set SEED_OWNER_USERNAME}
+      SEED_OWNER_PASSWORD: ${SEED_OWNER_PASSWORD:?Set SEED_OWNER_PASSWORD}
+      SEED_OWNER_DISPLAY_NAME: ${SEED_OWNER_DISPLAY_NAME:-مدیر رستوران}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+
+  web:
+    build:
+      context: .
+      target: web
+      args:
+        NODE_IMAGE: ${NODE_IMAGE:-node:22-bookworm-slim}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+      db-init:
+        condition: service_completed_successfully
+    ports:
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: postgresql://restaurant:${POSTGRES_PASSWORD:?Run node scripts/docker-setup.mjs first}@db:5432/restaurant
+      APP_ORIGIN: ${APP_ORIGIN:-http://127.0.0.1:3000}
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      UPLOAD_DIR: /app/data/uploads
+      SMS_PROVIDER: unconfigured
+      OTP_HASH_SECRET: ${OTP_HASH_SECRET:?Set a private 64-character hexadecimal OTP_HASH_SECRET}
+      TRUST_PROXY: "false"
+    volumes:
+      - restaurant-uploads:/app/data/uploads
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/health', {signal: AbortSignal.timeout(4000)}).then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   restaurant-db:
+  restaurant-uploads:
