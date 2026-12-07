@@ -1,13 +1,15 @@
 import { Pool, type PoolClient, type QueryResultRow } from "pg";
+import { getConnectionString } from "@netlify/database";
 
 let pool: Pool | undefined;
 export function getPool(): Pool {
   if (!pool) {
-    const connectionString = process.env.DATABASE_URL;
+    const connectionString =
+      process.env.DATABASE_URL || (process.env.NETLIFY_DB_URL ? getConnectionString() : undefined);
     if (!connectionString) throw new Error("DATABASE_URL is required");
     pool = new Pool({
       connectionString,
-      max: 10,
+      max: process.env.NETLIFY_DB_URL ? 3 : 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 5_000,
       statement_timeout: 10_000,

@@ -4,6 +4,8 @@
 
 ## اجرا با Docker Compose
 
+برای میزبانی Netlify، [راهنمای انتشار و تفاوت نگهداری داده‌ها](docs/netlify.md) را ببینید. Docker Compose مسیر اجرای محلی و سرور مستقل است.
+
 Docker Engine و Docker Compose جدید لازم است. در پوشهٔ پروژه:
 
 ```bash

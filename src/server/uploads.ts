@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import path from "node:path";
 import sharp from "sharp";
 import type { NextRequest } from "next/server";
 import type { ImageUploadResponse } from "../lib/contracts";
 import { rateLimit, requireStaff } from "./auth";
 import { ApiError, invalid } from "./errors";
 import { endpoint, json, requireOrigin } from "./http";
+import { readPhoto, savePhoto } from "./image-storage";
+export { uploadDirectory } from "./image-storage";
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_IMAGE_PIXELS = 24_000_000;
@@ -14,14 +14,6 @@ const MAX_MULTIPART_BYTES = MAX_IMAGE_BYTES + 64 * 1024;
 const IMAGE_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const allowedFormats = new Set(["jpeg", "png", "webp", "gif", "heif"]);
 let processing = 0;
-
-export function uploadDirectory() {
-  // Images live on a runtime volume; tracing must not package local files or secrets.
-  return path.resolve(
-    /* turbopackIgnore: true */ process.env.UPLOAD_DIR ||
-      path.join(process.cwd(), ".local", "uploads"),
-  );
-}
 
 /** Decode actual pixels, reject active formats, strip metadata and normalize orientation. */
 export async function sanitizeImage(input: Buffer) {
@@ -140,9 +132,7 @@ export const postUpload = endpoint(async (request) => {
   const input = await readUpload(request);
   const image = await sanitizeImage(input);
   const id = randomUUID();
-  const directory = uploadDirectory();
-  await mkdir(directory, { recursive: true, mode: 0o750 });
-  await writeFile(path.join(directory, `${id}.webp`), image.data, { flag: "wx", mode: 0o640 });
+  await savePhoto(id, image.data);
   const result: ImageUploadResponse = {
     imageUrl: `/api/images/${id}`,
     width: image.width,
@@ -153,11 +143,5 @@ export const postUpload = endpoint(async (request) => {
 
 export async function uploadedImage(id: string): Promise<Buffer | null> {
   if (!IMAGE_ID.test(id)) return null;
-  try {
-    return await readFile(path.join(uploadDirectory(), `${id}.webp`));
-  } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT")
-      return null;
-    throw error;
-  }
+  return readPhoto(id);
 }

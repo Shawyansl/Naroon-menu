@@ -4,3 +4,6 @@ sandbox_mode = "workspace-write"
 [agents]
 enabled = true
 max_concurrent_threads_per_session = 3
+
+[mcp_servers.netlify]
+url = "https://mcp.netlify.com/mcp"
