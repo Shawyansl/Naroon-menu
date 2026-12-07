@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { closePool, transaction } from "../src/server/db";
+import type { Pool } from "pg";
+import { closePool, getPool, transaction } from "../src/server/db";
 import { hashPassword } from "../src/server/auth";
 import { parse, passwordSchema, usernameSchema } from "../src/server/validation";
 
@@ -118,7 +119,7 @@ const items = [
     tags: [],
   },
 ];
-export async function seed() {
+export async function seed(pool: Pool = getPool()) {
   const username = parse(usernameSchema, process.env.SEED_OWNER_USERNAME);
   const password = parse(passwordSchema, process.env.SEED_OWNER_PASSWORD);
   const displayName = process.env.SEED_OWNER_DISPLAY_NAME?.trim();
@@ -167,7 +168,7 @@ export async function seed() {
         ],
       );
     }
-  });
+  }, pool);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   seed()

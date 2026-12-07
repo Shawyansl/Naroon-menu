@@ -25,8 +25,11 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
 ) {
   return getPool().query<T>(sql, values);
 }
-export async function transaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await getPool().connect();
+export async function transaction<T>(
+  work: (client: PoolClient) => Promise<T>,
+  connectionPool: Pool = getPool(),
+): Promise<T> {
+  const client = await connectionPool.connect();
   try {
     await client.query("BEGIN");
     await client.query("SET LOCAL lock_timeout = '5s'");
