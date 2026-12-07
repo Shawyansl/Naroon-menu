@@ -9,6 +9,7 @@ import { networkKey, rateLimit, readToken, setCookie, tokenHash } from "./auth";
 import { query, transaction } from "./db";
 import { ApiError, missing } from "./errors";
 import { deliverOtp, smsDelivery } from "./sms";
+import { otpHashSecret } from "./otp-config";
 
 export const CUSTOMER_COOKIE = "narvan_customer";
 const CUSTOMER_SECONDS = 30 * 24 * 3600;
@@ -17,10 +18,7 @@ function customerDto(row: Record<string, unknown>): CustomerUser {
   return { id: String(row.id), phone: String(row.phone), createdAt: iso(row.created_at as Date) };
 }
 function codeHash(id: string, phone: string, code: string): string {
-  const secret = process.env.OTP_HASH_SECRET;
-  if (!secret || !/^[a-f0-9]{64}$/i.test(secret))
-    throw new ApiError(503, "SMS_UNAVAILABLE", "ورود پیامکی هنوز پیکربندی نشده است.");
-  return createHmac("sha256", Buffer.from(secret, "hex"))
+  return createHmac("sha256", Buffer.from(otpHashSecret(), "hex"))
     .update(`${id}:${phone}:${code}`)
     .digest("hex");
 }

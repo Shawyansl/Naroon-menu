@@ -220,6 +220,52 @@ test("body hash has canonical item and property ordering", () => {
   assert.notEqual(orderBodyHash(body), orderBodyHash({ ...body, note: "متفاوت" }));
 });
 test("real PostgreSQL invariants and HTTP access controls", { skip: !enabled }, async (t) => {
+  await t.test(
+    "readiness rejects incomplete enabled SMS configuration even with a healthy database",
+    async () => {
+      const { GET } = await import("../src/app/api/health/route");
+      const values = {
+        SMS_PROVIDER: "smsir",
+        SMSIR_API_KEY: "test-only-key",
+        SMSIR_TEMPLATE_ID: "789012",
+        SMSIR_CODE_PARAMETER: "Code",
+        OTP_HASH_SECRET: "ab".repeat(32),
+      };
+      const saved = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = async () => {
+        throw new Error("Readiness must not send SMS");
+      };
+      try {
+        Object.assign(process.env, values);
+        assert.equal((await GET()).status, 200);
+        for (const key of [
+          "SMSIR_API_KEY",
+          "SMSIR_TEMPLATE_ID",
+          "SMSIR_CODE_PARAMETER",
+          "OTP_HASH_SECRET",
+        ]) {
+          const valid = process.env[key];
+          process.env[key] = "";
+          const response = await GET();
+          assert.equal(response.status, 503);
+          assert.deepEqual(await response.json(), { status: "unavailable" });
+          assert.equal(response.headers.get("cache-control"), "no-store");
+          process.env[key] = valid;
+        }
+        assert.equal((await GET()).status, 200);
+        process.env.SMS_PROVIDER = "unconfigured";
+        delete process.env.SMSIR_API_KEY;
+        assert.equal((await GET()).status, 200);
+      } finally {
+        globalThis.fetch = originalFetch;
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    },
+  );
   await t.test("migration is repeatable and password hashing works", async () => {
     await migrate();
     const stored = (await query("SELECT password_hash FROM staff_users WHERE id=$1", [ownerId]))
