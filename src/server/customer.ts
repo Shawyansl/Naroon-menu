@@ -55,7 +55,7 @@ export async function requestCustomerOtp(
   const hash = codeHash(id, phone, code);
   await rateLimit(`otp-network:${networkKey(request)}`, 30, 3600);
   await rateLimit(`otp-phone:${tokenHash(phone)}`, 10, 3600);
-  return transaction(async (client) => {
+  const challenge = await transaction(async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [`otp:${phone}`]);
     const last = (
       await client.query(
@@ -83,14 +83,34 @@ export async function requestCustomerOtp(
         [id, guest, phone, hash],
       )
     ).rows[0];
-    await deliverOtp({ challengeId: id, phone, code, createdAt: iso(row.created_at) });
     return {
       challengeId: id,
+      createdAt: iso(row.created_at),
       expiresAt: iso(row.expires_at),
       resendAt: iso(row.resend_at),
-      delivery,
     };
   });
+  try {
+    // Commit the proof and cooldown first; never hold DB locks across the provider request.
+    await deliverOtp({ challengeId: id, phone, code, createdAt: challenge.createdAt });
+  } catch (error) {
+    // An uncertain or rejected send cannot be used to sign in. Keep its cooldown
+    // so repeated clicks cannot cause duplicate paid requests after a timeout.
+    try {
+      await query("UPDATE customer_otp_challenges SET consumed_at=clock_timestamp() WHERE id=$1", [
+        id,
+      ]);
+    } catch {
+      console.warn(JSON.stringify({ event: "otp_failure_cleanup_failed" }));
+    }
+    throw error;
+  }
+  return {
+    challengeId: id,
+    expiresAt: challenge.expiresAt,
+    resendAt: challenge.resendAt,
+    delivery,
+  };
 }
 export async function verifyCustomerOtp(
   request: NextRequest,

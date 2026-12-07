@@ -58,7 +58,10 @@ services:
       HOSTNAME: 0.0.0.0
       PORT: "3000"
       UPLOAD_DIR: /app/data/uploads
-      SMS_PROVIDER: unconfigured
+      SMS_PROVIDER: ${SMS_PROVIDER:-unconfigured}
+      SMSIR_API_KEY: ${SMSIR_API_KEY:-}
+      SMSIR_TEMPLATE_ID: ${SMSIR_TEMPLATE_ID:-}
+      SMSIR_CODE_PARAMETER: ${SMSIR_CODE_PARAMETER:-Code}
       OTP_HASH_SECRET: ${OTP_HASH_SECRET:?Set a private 64-character hexadecimal OTP_HASH_SECRET}
       TRUST_PROXY: "false"
     volumes:

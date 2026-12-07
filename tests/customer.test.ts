@@ -381,6 +381,91 @@ test("customer OTP, isolation, history, cancellation and logout", { skip: !testU
       );
     },
   );
+  await t.test(
+    "SMS.ir proof commits before send; rejected sends keep cooldown and cannot verify",
+    async () => {
+      const saved = Object.fromEntries(
+        [
+          "SMS_PROVIDER",
+          "NODE_ENV",
+          "SMSIR_API_KEY",
+          "SMSIR_TEMPLATE_ID",
+          "SMSIR_CODE_PARAMETER",
+        ].map((key) => [key, process.env[key]]),
+      );
+      const originalFetch = globalThis.fetch;
+      const originalWarn = console.warn;
+      const outbox = await readFile(process.env.SMS_OUTBOX_PATH!, "utf8");
+      Object.assign(process.env, {
+        SMS_PROVIDER: "smsir",
+        NODE_ENV: "production",
+        SMSIR_API_KEY: "test-only-key",
+        SMSIR_TEMPLATE_ID: "789012",
+        SMSIR_CODE_PARAMETER: "Code",
+      });
+      try {
+        let code = "";
+        globalThis.fetch = async (_url, init) => {
+          code = JSON.parse(String(init?.body)).parameters[0].value;
+          const proof = await query("SELECT id FROM customer_otp_challenges WHERE phone=$1", [
+            "+989120000007",
+          ]);
+          assert.equal(proof.rowCount, 1);
+          return Response.json({ status: 1, data: { messageId: 42 } });
+        };
+        const response = await postCustomerOtpRequest(
+          req("/api/customer/otp/request", "POST", { phone: "09120000007" }),
+        );
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        assert.equal(body.delivery, "sms");
+        assert.equal("code" in body, false);
+        assert.equal("createdAt" in body, false);
+        const verified = await postCustomerOtpVerify(
+          req(
+            "/api/customer/otp/verify",
+            "POST",
+            { challengeId: body.challengeId, code },
+            cookie(response, GUEST_COOKIE),
+          ),
+        );
+        assert.equal(verified.status, 200);
+        let calls = 0;
+        console.warn = () => {};
+        globalThis.fetch = async () => {
+          calls++;
+          return new Response("private-provider-body", { status: 500 });
+        };
+        const failed = await postCustomerOtpRequest(
+          req("/api/customer/otp/request", "POST", { phone: "09120000008" }),
+        );
+        assert.equal(failed.status, 503);
+        assert.equal((await failed.text()).includes("private-provider-body"), false);
+        const proof = await query(
+          "SELECT consumed_at FROM customer_otp_challenges WHERE phone=$1",
+          ["+989120000008"],
+        );
+        assert.ok(proof.rows[0].consumed_at);
+        assert.equal(
+          (
+            await postCustomerOtpRequest(
+              req("/api/customer/otp/request", "POST", { phone: "09120000008" }),
+            )
+          ).status,
+          429,
+        );
+        assert.equal(calls, 1);
+        assert.equal(await readFile(process.env.SMS_OUTBOX_PATH!, "utf8"), outbox);
+      } finally {
+        globalThis.fetch = originalFetch;
+        console.warn = originalWarn;
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    },
+  );
   await t.test("unconfigured provider and production local provider fail closed", async () => {
     process.env.SMS_PROVIDER = "unconfigured";
     assert.equal(
