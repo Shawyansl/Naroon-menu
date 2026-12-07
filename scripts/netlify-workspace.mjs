@@ -4,7 +4,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = await realpath(fileURLToPath(new URL("../", import.meta.url)));
-const workspace = await mkdtemp(join(tmpdir(), "narvan-netlify-"));
+const temporaryBase = resolve(process.argv[2] || tmpdir());
+await mkdir(temporaryBase, { recursive: true });
+const workspace = await mkdtemp(join(temporaryBase, "narvan-netlify-"));
 // Build outside the repository: nested Git/workspace detection can otherwise
 // make CLI deployment look for functions in the parent project.
 for (const name of [
